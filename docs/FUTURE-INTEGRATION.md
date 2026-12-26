@@ -1,7 +1,7 @@
 # Future Integration: ternary-bayesian
 
 ## Current State
-Implements Bayesian inference on ternary variables: `TernaryDist` with entropy/variance/MAP, `BayesianNetwork` with DAG structure, conditional probability tables (CPTs), `belief_propagation` for exact inference, and variational inference for approximate inference.
+Implements Bayesian inference on ternary variables: `TernaryDist` with entropy/variance/MAP, `BayesianNetwork` with at most one parent per node, conditional probability tables (CPTs), exact inference by `propagate`, and a simple mixture fitter.
 
 ## Integration Opportunities
 
