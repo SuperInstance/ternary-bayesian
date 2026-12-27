@@ -10,6 +10,7 @@ fn main() {
     // KL divergence
     let uniform = TernaryDist::uniform();
     let kl = prior.kl_divergence(&uniform);
+    println!("KL(prior || uniform) = {kl:.4}");
 
     // Naive Bayes classifier
     let mut nb = TernaryNaiveBayes::new(3, 2).unwrap(); // 3 features, 2 classes
