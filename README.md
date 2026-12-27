@@ -2,18 +2,18 @@
 
 **Bayesian inference for ternary variables on $\{-1, 0, +1\}$.**
 
-`ternary-bayesian` provides a complete probabilistic framework for reasoning under uncertainty when variables take three values. It implements prior/posterior distributions, Bayesian networks with belief propagation, variational inference, and a Naive Bayes classifier — all specialized for balanced ternary sample spaces.
+`ternary-bayesian` is a small library for reasoning under uncertainty when variables take three values. It implements prior/posterior distributions, exact inference in tree-shaped Bayesian networks, a simple mixture fitter, and a Naive Bayes classifier — all specialized for balanced ternary sample spaces.
 
 ## Why It Matters
 
 Many real-world variables are naturally ternary: (negative, neutral, positive) sentiment, (decrease, stable, increase) trends, (reject, defer, accept) decisions. Standard binary Bayesian methods lose information by collapsing to two states; continuous methods add unnecessary complexity.
 
-This crate provides the full Bayesian inference stack on the ternary domain $\{-1, 0, +1\}$:
+This crate provides the basics of Bayesian inference on the ternary domain $\{-1, 0, +1\}$:
 
 - **Distributions:** Prior and posterior with normalization, entropy, KL divergence.
 - **Evidence updates:** Bayesian updating with reliability-weighted observations.
-- **Bayesian networks:** Directed graphical models with belief propagation.
-- **Variational inference:** Approximate inference via gradient descent.
+- **Bayesian networks:** Forests (at most one parent per node) with exact belief propagation.
+- **Mixture fitting:** Nudges a mixture towards a target distribution.
 - **Naive Bayes:** Classification with Laplace smoothing.
 
 ## How It Works
@@ -50,7 +50,7 @@ The normalizing constant (marginal likelihood) ensures the posterior sums to 1.
 
 $$P(E = e \mid X = x) = \begin{cases} r & \text{if } x = e \\ \frac{1-r}{2} & \text{if } x \neq e \end{cases}$$
 
-At $r = 1$ (perfect reliability), this is a point mass; at $r = 1/3$, it reduces to the prior (uninformative).
+At $r = 1$ (perfect reliability), this is a point mass; at $r = 1/3$, the posterior equals the prior (uninformative).
 
 **Complexity:** $O(1)$ — the ternary domain has only three values, so all operations are constant-time.
 
@@ -64,31 +64,15 @@ $D_{\text{KL}} \geq 0$ with equality iff $P = Q$ (Gibbs' inequality).
 
 ### Bayesian Networks
 
-A Bayesian network is a directed acyclic graph (DAG) where nodes represent ternary variables and edges represent conditional dependencies. Each node stores a **conditional probability table (CPT)**: $P(X_i \mid \text{parents}(X_i))$.
+Here a Bayesian network is a forest: each node has at most one parent, and its **conditional probability table (CPT)** gives $P(X_i \mid \text{parent}(X_i))$. Networks with several parents per node, or with cycles, are refused with an error.
 
-**Belief propagation** iteratively updates each node's marginal by combining parent beliefs through the CPT:
+`propagate()` computes exact marginals in one upward and one downward pass (Pearl's message passing). `observe()` records evidence on a node, which then informs its ancestors and descendants alike, and fails if the evidence is impossible under the model.
 
-$$P(X_i) = \sum_{\text{pa}} P(X_i \mid \text{pa}) \prod_{j \in \text{parents}(i)} P(\text{pa}_j)$$
+**Complexity:** $O(n)$ for $n$ nodes.
 
-The algorithm runs until convergence (total belief change $< \epsilon$) or a maximum iteration count:
+### Mixture Fitting
 
-$$\text{change} = \sum_i \sum_x |P^{(t)}(X_i = x) - P^{(t+1)}(X_i = x)|$$
-
-**Complexity:** $O(n \cdot k \cdot 3)$ per iteration, where $n$ is the number of nodes and $k$ is the maximum number of parents per node. Each parent value requires a CPT lookup, and there are 3 possible parent values.
-
-### Variational Inference
-
-For complex posteriors, variational inference approximates the target distribution with a mixture of simpler distributions:
-
-$$q(X) = \sum_{c=1}^{C} w_c \cdot q_c(X)$$
-
-The algorithm performs gradient ascent on the variational parameters to minimize $D_{\text{KL}}(q \| p)$:
-
-$$q_c^{(t+1)}(x) = \text{normalize}\!\left(q_c^{(t)}(x) + \alpha \cdot \nabla_{q_c} \mathcal{L}\right)$$
-
-where the gradient is the difference between the target and the current mixture prediction.
-
-**Complexity:** $O(C)$ per update step for $C$ mixture components.
+`VariationalInference` holds a weighted mixture $q(X) = \sum_c w_c \, q_c(X)$ and moves each component by $\alpha (p(x) - q(x))$ towards a target $p$. This reduces the squared difference; despite the type's name it is not variational inference over a model. `fit()` reports whether the mixture reached the requested tolerance.
 
 ### Naive Bayes Classification
 
@@ -106,17 +90,16 @@ The $+1$ prevents zero probabilities; the $+3$ reflects the three possible value
 
 ```toml
 [dependencies]
-ternary-bayesian = "0.1"
+ternary-bayesian = "0.2"
 ```
 
 ```rust
-use ternary_bayesian::{Ternary, TernaryDist, BayesianNetwork, BayesNode, CPT,
-                       TernaryNaiveBayes, VariationalInference};
+use ternary_bayesian::{Ternary, TernaryDist, TernaryNaiveBayes};
 
 // Prior: slightly positive
 let prior = TernaryDist::new(0.2, 0.3, 0.5).unwrap();
 // Likelihood: observed positive with 0.8 reliability
-let posterior = prior.update_with_evidence(Ternary::Pos, 0.8);
+let posterior = prior.update_with_evidence(Ternary::Pos, 0.8).unwrap();
 assert!(posterior.p_pos > prior.p_pos);
 
 // KL divergence
@@ -124,16 +107,16 @@ let uniform = TernaryDist::uniform();
 let kl = prior.kl_divergence(&uniform);
 
 // Naive Bayes classifier
-let mut nb = TernaryNaiveBayes::new(3, 2); // 3 features, 2 classes
+let mut nb = TernaryNaiveBayes::new(3, 2).unwrap(); // 3 features, 2 classes
 let training_data = vec![
     (vec![Ternary::Pos, Ternary::Pos, Ternary::Zero], 0),
     (vec![Ternary::Neg, Ternary::Neg, Ternary::Zero], 1),
     (vec![Ternary::Pos, Ternary::Zero, Ternary::Pos], 0),
     (vec![Ternary::Neg, Ternary::Zero, Ternary::Neg], 1),
 ];
-nb.train(&training_data, 2);
+nb.train(&training_data, 2).unwrap();
 let predicted = nb.predict(&[Ternary::Pos, Ternary::Pos, Ternary::Pos]);
-assert_eq!(predicted, 0);
+assert_eq!(predicted, Some(0));
 ```
 
 ## API
@@ -144,8 +127,8 @@ assert_eq!(predicted, 0);
 | `TernaryDist` | Probability distribution over ternary values | `new()`, `entropy()`, `map()`, `mean()`, `posterior()`, `kl_divergence()` |
 | `CPT` | Conditional probability table | `set()`, `get()`, `default_uniform()` |
 | `BayesNode` | Node in a Bayesian network | (fields: name, parents, cpt, prior) |
-| `BayesianNetwork` | DAG of ternary variables | `propagate()`, `observe()`, `marginal()` |
-| `VariationalInference` | Mixture approximation | `mixture()`, `update()`, `fit()` |
+| `BayesianNetwork` | Forest of ternary variables | `propagate()`, `observe()`, `marginal()` |
+| `VariationalInference` | Mixture fitted to a target | `mixture()`, `update()`, `fit()` |
 | `TernaryNaiveBayes` | Classifier with Laplace smoothing | `train()`, `predict()` |
 
 ## Architecture Notes
@@ -153,8 +136,6 @@ assert_eq!(predicted, 0);
 Bayesian inference is the probabilistic engine of the SuperInstance conservation law **γ + η = C**. The prior distribution represents the initial allocation of $\gamma$ (belief mass on each ternary value). Observations update the posterior, redistributing mass between $\gamma$ (high-confidence regions) and $\eta$ (uncertainty/entropy).
 
 The entropy of the posterior distribution directly measures $\eta$: high entropy means the evidence was uninformative ($\eta \to C$, conserving uncertainty); low entropy means the evidence was decisive ($\gamma \to C$, concentrating belief). The KL divergence between prior and posterior quantifies the **information gain** — the amount of $\eta$ converted to $\gamma$ by the observation.
-
-Belief propagation in Bayesian networks spreads information along graph edges, flowing $\gamma$ from observed nodes to unobserved neighbors, always maintaining the conservation bound $\gamma + \eta \leq C$.
 
 ## References
 

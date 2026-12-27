@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::neg_multiply, clippy::new_without_default)]
 
 //! Bayesian inference for ternary variables on {-1, 0, +1}.
 //!
@@ -47,12 +48,11 @@ pub struct TernaryDist {
 }
 
 impl TernaryDist {
+    /// Normalised weights; `None` if one is negative or not finite, or all are zero.
     pub fn new(p_neg: f64, p_zero: f64, p_pos: f64) -> Option<Self> {
-        if p_neg < 0.0 || p_zero < 0.0 || p_pos < 0.0 {
-            return None;
-        }
         let sum = p_neg + p_zero + p_pos;
-        if sum <= 0.0 {
+        let ok = |p: f64| p.is_finite() && p >= 0.0;
+        if !(ok(p_neg) && ok(p_zero) && ok(p_pos) && sum.is_finite() && sum > 0.0) {
             return None;
         }
         Some(TernaryDist {
@@ -108,45 +108,23 @@ impl TernaryDist {
         e2 - m * m
     }
 
-    /// Bayesian update with likelihood.
-    pub fn posterior(&self, likelihood: &TernaryDist) -> TernaryDist {
-        let p_neg = self.p_neg * likelihood.p_neg;
-        let p_zero = self.p_zero * likelihood.p_zero;
-        let p_pos = self.p_pos * likelihood.p_pos;
-        let sum = p_neg + p_zero + p_pos;
-        if sum <= 0.0 {
-            return self.clone();
-        }
-        TernaryDist {
-            p_neg: p_neg / sum,
-            p_zero: p_zero / sum,
-            p_pos: p_pos / sum,
-        }
+    /// Posterior after multiplying by a likelihood. `None` if the evidence has
+    /// probability zero here, or either argument is invalid.
+    pub fn posterior(&self, likelihood: &TernaryDist) -> Option<TernaryDist> {
+        TernaryDist::new(
+            self.p_neg * likelihood.p_neg,
+            self.p_zero * likelihood.p_zero,
+            self.p_pos * likelihood.p_pos,
+        )
     }
 
-    /// Update with observed ternary evidence using a noise model.
-    pub fn update_with_evidence(&self, evidence: Ternary, reliability: f64) -> TernaryDist {
-        let likelihood = match evidence {
-            Ternary::Neg => TernaryDist {
-                p_neg: reliability,
-                p_zero: (1.0 - reliability) / 2.0,
-                p_pos: (1.0 - reliability) / 2.0,
-            },
-            Ternary::Zero => TernaryDist {
-                p_neg: (1.0 - reliability) / 2.0,
-                p_zero: reliability,
-                p_pos: (1.0 - reliability) / 2.0,
-            },
-            Ternary::Pos => TernaryDist {
-                p_neg: (1.0 - reliability) / 2.0,
-                p_zero: (1.0 - reliability) / 2.0,
-                p_pos: reliability,
-            },
-        };
-        self.posterior(&likelihood)
+    /// Update on an observation that is right with probability `reliability`.
+    /// `None` if that is outside [0, 1] or the observation is impossible here.
+    pub fn update_with_evidence(&self, evidence: Ternary, reliability: f64) -> Option<TernaryDist> {
+        self.posterior(&observation(evidence, reliability)?)
     }
 
-    /// KL divergence from self to other.
+    /// KL divergence in bits; infinite where `other` rules out what `self` allows.
     pub fn kl_divergence(&self, other: &TernaryDist) -> f64 {
         let mut kl = 0.0;
         for (p, q) in &[
@@ -154,11 +132,81 @@ impl TernaryDist {
             (self.p_zero, other.p_zero),
             (self.p_pos, other.p_pos),
         ] {
-            if *p > 0.0 && *q > 0.0 {
+            if *p > 0.0 {
                 kl += p * (p / q).log2();
             }
         }
         kl
+    }
+}
+
+/// The likelihood of an observation that is right with probability `reliability`.
+fn observation(evidence: Ternary, reliability: f64) -> Option<TernaryDist> {
+    if !(0.0..=1.0).contains(&reliability) {
+        return None;
+    }
+    let p = |v| {
+        if v == evidence {
+            reliability
+        } else {
+            (1.0 - reliability) / 2.0
+        }
+    };
+    TernaryDist::new(p(Ternary::Neg), p(Ternary::Zero), p(Ternary::Pos))
+}
+
+/// Why inference, training or fitting could not be done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BayesError {
+    /// No node has this index.
+    UnknownNode(usize),
+    /// A node names more than one parent; a `CPT` can condition on only one.
+    MultipleParents(usize),
+    /// The parent links contain a cycle.
+    Cycle,
+    /// A node lacks a CPT row for some parent value.
+    MissingRow(usize),
+    /// A probability, reliability, rate or size is out of range.
+    InvalidInput,
+    /// The evidence has probability zero under the model.
+    ImpossibleEvidence,
+}
+
+impl std::fmt::Display for BayesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BayesError::UnknownNode(i) => write!(f, "no node {i}"),
+            BayesError::MultipleParents(i) => {
+                write!(f, "node {i}: more than one parent is not supported")
+            }
+            BayesError::Cycle => write!(f, "parent links contain a cycle"),
+            BayesError::MissingRow(i) => write!(f, "node {i}: CPT row missing"),
+            BayesError::InvalidInput => write!(f, "invalid input"),
+            BayesError::ImpossibleEvidence => write!(f, "evidence has probability zero"),
+        }
+    }
+}
+
+impl std::error::Error for BayesError {}
+
+type Vector = [f64; 3];
+
+fn vector(d: &TernaryDist) -> Result<Vector, BayesError> {
+    let d = TernaryDist::new(d.p_neg, d.p_zero, d.p_pos).ok_or(BayesError::InvalidInput)?;
+    Ok([d.p_neg, d.p_zero, d.p_pos])
+}
+
+fn product(a: Vector, b: Vector) -> Vector {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+/// Scale to sum 1; all zeros means the evidence cannot happen.
+fn unit(v: Vector) -> Result<Vector, BayesError> {
+    let sum = v[0] + v[1] + v[2];
+    if sum > 0.0 {
+        Ok([v[0] / sum, v[1] / sum, v[2] / sum])
+    } else {
+        Err(BayesError::ImpossibleEvidence)
     }
 }
 
@@ -202,229 +250,314 @@ pub struct BayesNode {
     pub prior: TernaryDist,
 }
 
-/// Bayesian network on ternary variables.
+/// A Bayesian network in which each node has at most one parent (a forest),
+/// with exact inference by message passing.
 #[derive(Debug, Clone)]
 pub struct BayesianNetwork {
     pub nodes: Vec<BayesNode>,
+    /// Marginals as of the last successful `propagate` or `observe`; before
+    /// that, each node's `prior`.
     pub beliefs: Vec<TernaryDist>,
+    evidence: Vec<(usize, TernaryDist)>,
 }
 
 impl BayesianNetwork {
+    /// A node's `prior` is used only if it has no parent.
     pub fn new(nodes: Vec<BayesNode>) -> Self {
         let beliefs = nodes.iter().map(|n| n.prior.clone()).collect();
-        BayesianNetwork { nodes, beliefs }
+        BayesianNetwork {
+            nodes,
+            beliefs,
+            evidence: Vec::new(),
+        }
     }
 
-    /// Run one round of belief propagation.
-    pub fn propagate_round(&mut self) -> f64 {
-        let mut total_change = 0.0;
-        for i in 0..self.nodes.len() {
-            let node = &self.nodes[i];
-            if node.parents.is_empty() {
-                continue;
-            }
-            // Combine parent beliefs to compute marginal
-            let mut combined = TernaryDist::uniform();
-            for &p_idx in &node.parents {
-                let parent_belief = &self.beliefs[p_idx];
-                for parent_val in Ternary::values() {
-                    if let Some(child_dist) = node.cpt.get(parent_val) {
-                        let weight = parent_belief.probability(parent_val);
-                        let p_neg = combined.p_neg * (1.0 - weight) + child_dist.p_neg * weight;
-                        let p_zero = combined.p_zero * (1.0 - weight) + child_dist.p_zero * weight;
-                        let p_pos = combined.p_pos * (1.0 - weight) + child_dist.p_pos * weight;
-                        let sum = p_neg + p_zero + p_pos;
-                        if sum > 0.0 {
-                            combined = TernaryDist {
-                                p_neg: p_neg / sum,
-                                p_zero: p_zero / sum,
-                                p_pos: p_pos / sum,
-                            };
-                        }
+    /// Recompute every node's marginal given all observations so far.
+    pub fn propagate(&mut self) -> Result<(), BayesError> {
+        self.beliefs = self.infer()?;
+        Ok(())
+    }
+
+    /// Record an observation of a node and update all marginals. On error
+    /// nothing changes.
+    pub fn observe(
+        &mut self,
+        node_idx: usize,
+        evidence: Ternary,
+        reliability: f64,
+    ) -> Result<(), BayesError> {
+        if node_idx >= self.nodes.len() {
+            return Err(BayesError::UnknownNode(node_idx));
+        }
+        let likelihood = observation(evidence, reliability).ok_or(BayesError::InvalidInput)?;
+        self.evidence.push((node_idx, likelihood));
+        let result = self.propagate();
+        if result.is_err() {
+            self.evidence.pop();
+        }
+        result
+    }
+
+    /// The marginal of a node, or `None` if there is no such node.
+    pub fn marginal(&self, node_idx: usize) -> Option<&TernaryDist> {
+        self.beliefs.get(node_idx)
+    }
+
+    fn infer(&self) -> Result<Vec<TernaryDist>, BayesError> {
+        let n = self.nodes.len();
+        let mut children = vec![Vec::new(); n];
+        let mut order = Vec::with_capacity(n);
+        let mut rows = vec![[[0.0; 3]; 3]; n];
+        for (i, node) in self.nodes.iter().enumerate() {
+            match node.parents[..] {
+                [] => order.push(i),
+                [p] => {
+                    children
+                        .get_mut(p)
+                        .ok_or(BayesError::UnknownNode(p))?
+                        .push(i);
+                    for (row, value) in rows[i].iter_mut().zip(Ternary::values()) {
+                        *row = vector(node.cpt.get(value).ok_or(BayesError::MissingRow(i))?)?;
                     }
                 }
-            }
-            let old = &self.beliefs[i];
-            total_change += (old.p_neg - combined.p_neg).abs()
-                + (old.p_zero - combined.p_zero).abs()
-                + (old.p_pos - combined.p_pos).abs();
-            self.beliefs[i] = combined;
-        }
-        total_change
-    }
-
-    /// Run belief propagation until convergence or max iterations.
-    pub fn propagate(&mut self, max_iters: usize, threshold: f64) -> usize {
-        for i in 0..max_iters {
-            let change = self.propagate_round();
-            if change < threshold {
-                return i + 1;
+                _ => return Err(BayesError::MultipleParents(i)),
             }
         }
-        max_iters
-    }
-
-    /// Observe a node with evidence.
-    pub fn observe(&mut self, node_idx: usize, evidence: Ternary, reliability: f64) {
-        if node_idx < self.beliefs.len() {
-            self.beliefs[node_idx] = self.beliefs[node_idx].update_with_evidence(evidence, reliability);
+        let mut next = 0;
+        while next < order.len() {
+            order.extend_from_slice(&children[order[next]]);
+            next += 1;
         }
-    }
+        if order.len() != n {
+            return Err(BayesError::Cycle);
+        }
 
-    /// Get the marginal belief for a node.
-    pub fn marginal(&self, node_idx: usize) -> &TernaryDist {
-        &self.beliefs[node_idx]
+        let mut local = vec![[1.0; 3]; n];
+        for (i, likelihood) in &self.evidence {
+            let slot = local.get_mut(*i).ok_or(BayesError::UnknownNode(*i))?;
+            *slot = unit(product(*slot, vector(likelihood)?))?;
+        }
+
+        // Upwards: what each subtree says about its root, and about the parent.
+        let mut lambda = local.clone();
+        let mut message = vec![[1.0; 3]; n];
+        for &i in order.iter().rev() {
+            for &c in &children[i] {
+                lambda[i] = unit(product(lambda[i], message[c]))?;
+            }
+            if !self.nodes[i].parents.is_empty() {
+                let m = rows[i].map(|r| r.iter().zip(lambda[i]).map(|(a, b)| a * b).sum());
+                message[i] = unit(m)?;
+            }
+        }
+
+        // Downwards: what everything outside a subtree says about its root.
+        let mut pi = vec![[1.0; 3]; n];
+        let mut beliefs = vec![TernaryDist::uniform(); n];
+        for &i in &order {
+            if self.nodes[i].parents.is_empty() {
+                pi[i] = vector(&self.nodes[i].prior)?;
+            }
+            let b = unit(product(pi[i], lambda[i]))?;
+            beliefs[i] = TernaryDist {
+                p_neg: b[0],
+                p_zero: b[1],
+                p_pos: b[2],
+            };
+            // Products of the sibling messages after each child.
+            let kids = &children[i];
+            let mut after = vec![[1.0; 3]; kids.len() + 1];
+            for (k, &c) in kids.iter().enumerate().rev() {
+                after[k] = unit(product(after[k + 1], message[c]))?;
+            }
+            let mut before = unit(product(pi[i], local[i]))?;
+            for (k, &c) in kids.iter().enumerate() {
+                let from_parent = unit(product(before, after[k + 1]))?;
+                let mut down = [0.0; 3];
+                for (weight, row) in from_parent.iter().zip(rows[c]) {
+                    for (d, p) in down.iter_mut().zip(row) {
+                        *d += weight * p;
+                    }
+                }
+                pi[c] = unit(down)?;
+                before = unit(product(before, message[c]))?;
+            }
+        }
+        Ok(beliefs)
     }
 }
 
-/// Variational inference approximation for ternary distributions.
+/// Largest number of mixture components.
+pub const MAX_COMPONENTS: usize = 10_000;
+/// Largest number of features times classes in a classifier.
+pub const MAX_PARAMETERS: usize = 1_000_000;
+
+/// A mixture of ternary distributions nudged towards a target. It reduces the
+/// squared difference; it does not minimise a variational bound.
 pub struct VariationalInference {
     pub distributions: Vec<TernaryDist>,
     pub weights: Vec<f64>,
 }
 
 impl VariationalInference {
-    pub fn new(n_components: usize) -> Self {
-        let distributions = vec![TernaryDist::uniform(); n_components];
-        let weights = vec![1.0 / n_components as f64; n_components];
-        VariationalInference {
-            distributions,
-            weights,
+    /// `None` unless `1 <= n_components <= MAX_COMPONENTS`.
+    pub fn new(n_components: usize) -> Option<Self> {
+        if n_components == 0 || n_components > MAX_COMPONENTS {
+            return None;
         }
+        Some(VariationalInference {
+            distributions: vec![TernaryDist::uniform(); n_components],
+            weights: vec![1.0 / n_components as f64; n_components],
+        })
     }
 
-    /// Compute the mixture distribution.
-    pub fn mixture(&self) -> TernaryDist {
-        let mut p_neg = 0.0;
-        let mut p_zero = 0.0;
-        let mut p_pos = 0.0;
+    /// The weighted mixture; `None` if the parts or weights are invalid.
+    pub fn mixture(&self) -> Option<TernaryDist> {
+        if self.weights.len() != self.distributions.len()
+            || self.weights.iter().any(|w| !(w.is_finite() && *w >= 0.0))
+        {
+            return None;
+        }
+        let mut total = [0.0; 3];
         for (dist, w) in self.distributions.iter().zip(&self.weights) {
-            p_neg += dist.p_neg * w;
-            p_zero += dist.p_zero * w;
-            p_pos += dist.p_pos * w;
-        }
-        let sum = p_neg + p_zero + p_pos;
-        TernaryDist {
-            p_neg: p_neg / sum,
-            p_zero: p_zero / sum,
-            p_pos: p_pos / sum,
-        }
-    }
-
-    /// Run variational update step.
-    pub fn update(&mut self, target: &TernaryDist, lr: f64) -> f64 {
-        let mix = self.mixture();
-        let mut total_change = 0.0;
-        for i in 0..self.distributions.len() {
-            let d = &mut self.distributions[i];
-            let grad_neg = target.p_neg - mix.p_neg;
-            let grad_zero = target.p_zero - mix.p_zero;
-            let grad_pos = target.p_pos - mix.p_pos;
-            let new_neg = (d.p_neg + lr * grad_neg).max(1e-8);
-            let new_zero = (d.p_zero + lr * grad_zero).max(1e-8);
-            let new_pos = (d.p_pos + lr * grad_pos).max(1e-8);
-            let sum = new_neg + new_zero + new_pos;
-            let old_neg = d.p_neg;
-            let old_zero = d.p_zero;
-            let old_pos = d.p_pos;
-            d.p_neg = new_neg / sum;
-            d.p_zero = new_zero / sum;
-            d.p_pos = new_pos / sum;
-            total_change += (d.p_neg - old_neg).abs() + (d.p_zero - old_zero).abs() + (d.p_pos - old_pos).abs();
-        }
-        total_change
-    }
-
-    /// Run variational inference until convergence.
-    pub fn fit(&mut self, target: &TernaryDist, lr: f64, max_iters: usize, threshold: f64) -> usize {
-        for i in 0..max_iters {
-            let change = self.update(target, lr);
-            if change < threshold {
-                return i + 1;
+            let v = vector(dist).ok()?;
+            for (t, p) in total.iter_mut().zip(v) {
+                *t += p * w;
             }
         }
-        max_iters
+        TernaryDist::new(total[0], total[1], total[2])
+    }
+
+    /// One step at rate `0 < lr <= 1`. Returns the total change.
+    pub fn update(&mut self, target: &TernaryDist, lr: f64) -> Result<f64, BayesError> {
+        if !(lr > 0.0 && lr <= 1.0) {
+            return Err(BayesError::InvalidInput);
+        }
+        let target = vector(target)?;
+        let mix = vector(&self.mixture().ok_or(BayesError::InvalidInput)?)?;
+        let mut total_change = 0.0;
+        for d in &mut self.distributions {
+            let old = [d.p_neg, d.p_zero, d.p_pos];
+            let mut new = [0.0; 3];
+            for k in 0..3 {
+                new[k] = (old[k] + lr * (target[k] - mix[k])).max(1e-8);
+            }
+            let new = unit(new)?;
+            total_change += (0..3).map(|k| (new[k] - old[k]).abs()).sum::<f64>();
+            (d.p_neg, d.p_zero, d.p_pos) = (new[0], new[1], new[2]);
+        }
+        Ok(total_change)
+    }
+
+    /// Update until the mixture is within `tolerance` (summed absolute
+    /// difference) of the target. `Ok(None)` if that was not reached.
+    pub fn fit(
+        &mut self,
+        target: &TernaryDist,
+        lr: f64,
+        max_iters: usize,
+        tolerance: f64,
+    ) -> Result<Option<usize>, BayesError> {
+        let goal = vector(target)?;
+        for i in 1..=max_iters.min(1_000_000) {
+            self.update(target, lr)?;
+            let mix = vector(&self.mixture().ok_or(BayesError::InvalidInput)?)?;
+            if (0..3).map(|k| (mix[k] - goal[k]).abs()).sum::<f64>() <= tolerance {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
     }
 }
 
-/// Naive Bayes classifier for ternary features.
+/// Naive Bayes classifier with ternary features.
 pub struct TernaryNaiveBayes {
-    pub class_priors: Vec<TernaryDist>,
+    /// P(class), one per class.
+    pub class_priors: Vec<f64>,
     pub feature_likelihoods: Vec<Vec<TernaryDist>>, // feature_idx -> class -> likelihood
 }
 
 impl TernaryNaiveBayes {
-    pub fn new(n_features: usize, n_classes: usize) -> Self {
-        TernaryNaiveBayes {
-            class_priors: vec![TernaryDist::uniform(); n_classes],
-            feature_likelihoods: vec![vec![TernaryDist::uniform(); n_classes]; n_features],
+    /// `None` for no classes or more than `MAX_PARAMETERS` parameters.
+    pub fn new(n_features: usize, n_classes: usize) -> Option<Self> {
+        if n_classes == 0
+            || n_features > MAX_PARAMETERS
+            || n_features.max(1).checked_mul(n_classes)? > MAX_PARAMETERS
+        {
+            return None;
         }
+        Some(TernaryNaiveBayes {
+            class_priors: vec![1.0 / n_classes as f64; n_classes],
+            feature_likelihoods: vec![vec![TernaryDist::uniform(); n_classes]; n_features],
+        })
     }
 
-    /// Train from data with Laplace smoothing.
-    pub fn train(&mut self, data: &[(Vec<Ternary>, usize)], n_classes: usize) {
-        let mut class_counts = vec![0usize; n_classes];
+    /// Fit from labelled rows, with add-one smoothing of the features. Empty
+    /// data, a wrong row length or a class out of range changes nothing.
+    pub fn train(
+        &mut self,
+        data: &[(Vec<Ternary>, usize)],
+        n_classes: usize,
+    ) -> Result<(), BayesError> {
         let n_features = self.feature_likelihoods.len();
-        let mut feature_counts: Vec<Vec<[usize; 3]>> = vec![vec![[1; 3]; n_classes]; n_features];
-
+        if data.is_empty()
+            || Self::new(n_features, n_classes).is_none()
+            || data
+                .iter()
+                .any(|(f, c)| f.len() != n_features || *c >= n_classes)
+        {
+            return Err(BayesError::InvalidInput);
+        }
+        let mut class_counts = vec![0usize; n_classes];
+        let mut feature_counts = vec![vec![[1usize; 3]; n_classes]; n_features];
         for (features, class) in data {
             class_counts[*class] += 1;
-            for (fi, feat) in features.iter().enumerate() {
-                let idx = match feat {
-                    Ternary::Neg => 0,
-                    Ternary::Zero => 1,
-                    Ternary::Pos => 2,
-                };
-                feature_counts[fi][*class][idx] += 1;
+            for (counts, feat) in feature_counts.iter_mut().zip(features) {
+                counts[*class][(feat.to_i8() + 1) as usize] += 1;
             }
         }
-
-        let total: usize = class_counts.iter().sum();
-        for c in 0..n_classes {
-            let count = class_counts[c] as f64;
-            // Store class prior P(class=c) in p_pos field.
-            // (TernaryDist is a poor fit for class priors — this is a known
-            // limitation of the API design. The prior probability lives in p_pos.)
-            let prior = if total > 0 { count / total as f64 } else { 1.0 / n_classes as f64 };
-            self.class_priors[c] = TernaryDist {
-                p_neg: 0.0,
-                p_zero: 0.0,
-                p_pos: prior,
-            };
-        }
-
-        for fi in 0..n_features {
-            for c in 0..n_classes {
-                let counts = &feature_counts[fi][c];
-                let sum = counts[0] + counts[1] + counts[2];
-                self.feature_likelihoods[fi][c] = TernaryDist {
-                    p_neg: counts[0] as f64 / sum as f64,
-                    p_zero: counts[1] as f64 / sum as f64,
-                    p_pos: counts[2] as f64 / sum as f64,
-                };
-            }
-        }
+        self.class_priors = class_counts
+            .iter()
+            .map(|&c| c as f64 / data.len() as f64)
+            .collect();
+        self.feature_likelihoods = feature_counts
+            .iter()
+            .map(|classes| {
+                classes
+                    .iter()
+                    .map(|c| {
+                        let sum = (c[0] + c[1] + c[2]) as f64;
+                        TernaryDist {
+                            p_neg: c[0] as f64 / sum,
+                            p_zero: c[1] as f64 / sum,
+                            p_pos: c[2] as f64 / sum,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(())
     }
 
-    /// Predict class for a set of features.
-    pub fn predict(&self, features: &[Ternary]) -> usize {
-        let n_classes = self.class_priors.len();
-        let mut best_class = 0;
+    /// The most probable class. `None` for a wrong number of features or if
+    /// every class has probability zero.
+    pub fn predict(&self, features: &[Ternary]) -> Option<usize> {
+        if features.len() != self.feature_likelihoods.len() {
+            return None;
+        }
+        let mut best = None;
         let mut best_score = f64::NEG_INFINITY;
-
-        for c in 0..n_classes {
-            // Start with log class prior P(class=c)
-            let prior = self.class_priors[c].p_pos;
-            let mut score = if prior > 0.0 { prior.ln() } else { f64::NEG_INFINITY };
-            for (fi, feat) in features.iter().enumerate() {
-                score += self.feature_likelihoods[fi][c].probability(*feat).ln();
+        for (c, prior) in self.class_priors.iter().enumerate() {
+            let mut score = prior.ln();
+            for (classes, feat) in self.feature_likelihoods.iter().zip(features) {
+                score += classes.get(c)?.probability(*feat).ln();
             }
             if score > best_score {
                 best_score = score;
-                best_class = c;
+                best = Some(c);
             }
         }
-        best_class
+        best
     }
 }
 
@@ -503,14 +636,14 @@ mod tests {
     fn test_posterior_update() {
         let prior = TernaryDist::uniform();
         let likelihood = TernaryDist::new(0.8, 0.1, 0.1).unwrap();
-        let post = prior.posterior(&likelihood);
+        let post = prior.posterior(&likelihood).unwrap();
         assert!(post.p_neg > 0.5);
     }
 
     #[test]
     fn test_evidence_update() {
         let prior = TernaryDist::uniform();
-        let post = prior.update_with_evidence(Ternary::Pos, 0.9);
+        let post = prior.update_with_evidence(Ternary::Pos, 0.9).unwrap();
         assert!(post.p_pos > 0.5);
         assert!(post.p_pos < 1.0);
     }
@@ -548,8 +681,7 @@ mod tests {
             prior: TernaryDist::uniform(),
         };
         let mut net = BayesianNetwork::new(vec![node_a, node_b]);
-        let iters = net.propagate(100, 1e-6);
-        assert!(iters <= 100);
+        net.propagate().unwrap();
         // B should shift toward Pos since A is biased Pos
         assert!(net.beliefs[1].p_pos > net.beliefs[1].p_neg);
     }
@@ -563,24 +695,23 @@ mod tests {
             prior: TernaryDist::uniform(),
         };
         let mut net = BayesianNetwork::new(vec![node_a]);
-        net.observe(0, Ternary::Pos, 0.95);
-        assert!(net.marginal(0).p_pos > 0.9);
+        net.observe(0, Ternary::Pos, 0.95).unwrap();
+        assert!(net.marginal(0).unwrap().p_pos > 0.9);
     }
 
     #[test]
     fn test_variational_inference() {
-        let mut vi = VariationalInference::new(3);
+        let mut vi = VariationalInference::new(3).unwrap();
         let target = TernaryDist::new(0.1, 0.2, 0.7).unwrap();
-        let iters = vi.fit(&target, 0.1, 1000, 1e-6);
-        let mix = vi.mixture();
+        assert!(vi.fit(&target, 0.1, 1000, 1e-6).unwrap().is_some());
+        let mix = vi.mixture().unwrap();
         assert!((mix.p_pos - 0.7).abs() < 0.1);
-        assert!(iters <= 1000);
     }
 
     #[test]
     fn test_variational_mixture() {
-        let vi = VariationalInference::new(2);
-        let mix = vi.mixture();
+        let vi = VariationalInference::new(2).unwrap();
+        let mix = vi.mixture().unwrap();
         assert!((mix.p_neg - 1.0 / 3.0).abs() < 1e-10);
     }
 
@@ -593,10 +724,10 @@ mod tests {
             (vec![Ternary::Pos, Ternary::Zero], 1),
             (vec![Ternary::Zero, Ternary::Zero], 2),
         ];
-        let mut nb = TernaryNaiveBayes::new(2, 3);
-        nb.train(&data, 3);
+        let mut nb = TernaryNaiveBayes::new(2, 3).unwrap();
+        nb.train(&data, 3).unwrap();
         let pred = nb.predict(&[Ternary::Neg, Ternary::Neg]);
-        assert_eq!(pred, 0);
+        assert_eq!(pred, Some(0));
     }
 
     #[test]
@@ -610,9 +741,9 @@ mod tests {
     #[test]
     fn test_multiple_evidence_updates() {
         let mut d = TernaryDist::uniform();
-        d = d.update_with_evidence(Ternary::Pos, 0.8);
-        d = d.update_with_evidence(Ternary::Pos, 0.8);
-        d = d.update_with_evidence(Ternary::Pos, 0.8);
+        d = d.update_with_evidence(Ternary::Pos, 0.8).unwrap();
+        d = d.update_with_evidence(Ternary::Pos, 0.8).unwrap();
+        d = d.update_with_evidence(Ternary::Pos, 0.8).unwrap();
         assert!(d.p_pos > 0.9);
     }
 }
